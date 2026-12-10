@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "vehicle-tracker-remover"
+dll = "viper_vehicle_tracker_remover.dll"
+name = "Vehicle Tracker Remover"
+description = "Strip anti-theft trackers, immobilizers, and alarms from any stolen or restricted vehicle in one click — or auto-strip on enter. v0.2.0 adds Register as Personal Vehicle (marks owned, garage-saveable, unstealable, with a Personal Vehicle map blip)."
+license = "GPL-3.0-or-later"
+abi = 2
