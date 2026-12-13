@@ -26,3 +26,9 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **□ΞnCrypTΞD□** (`@.encryptedstudios`, [Discord](https://discord.com/users/455448854045786113)) — claimed & built tracker removal
+- **MadeByBenji** (`@requi8m`, [Discord](https://discord.com/users/237959131271528449)) — original mod request (remove vehicle tracker)
+- **ZeOliphant96** (`@zeoliphant21`, [Discord](https://discord.com/users/332534181823512576)) — Register as Personal Vehicle request
