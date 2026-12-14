@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.2.7
+
+- **Real anti-theft GPS tracker & plane theft gatekeeper fix**:
+  - Added `CMD_SET_ENTITY_CAN_BE_STOLEN` (`0x61DEA2C9752A9062(veh, false)`), which sets `Comp30 + 0xE0` bit 2 (`0x04`) — the flag checked by GTA VI 1.0.2.1's central theft gatekeeper to actually terminate the anti-theft GPS tracker updater and block `IS_STOLEN` re-stamping and `Wanted_OnCrime` on planes and tracked vehicles.
+  - Added `CMD_CLEAR_IMMOBILISER_B` (`0xEF7185CF3B34C7C6(veh, false)`) alongside `0xE0EF4FFB6A7C23C7(veh, false)` so both immobilizer flags (bit 12 and bit 13) are cleared on strip and auto-strip.
+
 ## v0.2.6
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

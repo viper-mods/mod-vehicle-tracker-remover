@@ -1,4 +1,4 @@
-//! Vehicle Tracker Remover (`vehicle-tracker-remover` v0.2.0) for GTA VI (VIper).
+//! Vehicle Tracker Remover (`vehicle-tracker-remover` v0.2.7) for GTA VI (VIper).
 //!
 //! Strips anti-theft trackers, immobilizers, alarms, door locks, stolen flags, and
 //! police wanted-level triggers from your current or nearest vehicle in one click,
@@ -12,7 +12,8 @@
 //! - `register_personal_vehicle` (unbound by default): 1-click Register as Personal Vehicle
 //! - `toggle_auto_strip` (unbound by default): Toggle Auto-Strip on Enter
 
-#![no_std]
+#![cfg_attr(not(test), no_std)]
+#![cfg_attr(test, allow(dead_code))]
 
 extern crate alloc;
 
@@ -28,6 +29,7 @@ use viper::events::GameEvent;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::{Blip, Game, Key, Mod, Model, Result, ScriptHandle, Vehicle};
 
+#[cfg(not(test))]
 viper::register!(register);
 
 // ---------------------------------------------------------------------------
@@ -54,10 +56,38 @@ const HASH_CLEAR_BLIP: u64 = 0xD1E674FEFE46D735; // (Blip) -> BOOL
 // Verified ownership / personal-vehicle registration natives (natives.json, build 1.0.2.1):
 const HASH_SET_VEHICLE_IS_CONSIDERED_BY_PLAYER: u64 = 0x93A7DA1AAB7FF2C7; // (Vehicle, BOOL) -> void
 const HASH_SET_VEHICLE_CAN_SAVE_IN_GARAGE: u64 = 0x644FAD83099BCA80; // (Vehicle, BOOL) -> void
-const HASH_SET_VEHICLE_NEEDS_TO_BE_HOTWIRED: u64 = 0xE0EF4FFB6A7C23C7; // (Vehicle, BOOL) -> void
+const HASH_SET_VEHICLE_NEEDS_TO_BE_HOTWIRED: u64 = 0xE0EF4FFB6A7C23C7; // (Vehicle, BOOL) -> void (clears immobiliser bit 13)
+const CMD_CLEAR_IMMOBILISER_B: u64 = 0xEF71_85CF_3B34_C7C6; // (Vehicle, BOOL) -> void (false clears Comp18 + 0x10 bit 12)
+/// Verified GTA VI 1.0.2.1 native (`sub_143C1C010`): calling with `(veh, false)` sets
+/// `Comp30 + 0xE0 |= 0x04` (bit 2), which is the flag checked by the central theft gatekeeper
+/// (`sub_144FC0DB0`) to kill the anti-theft GPS tracker (`sub_140F0B7E0` / `sub_14301D550`) and
+/// prevent theft re-stamping (`IS_STOLEN`) & `Wanted_OnCrime` on planes and tracked vehicles.
+const CMD_SET_ENTITY_CAN_BE_STOLEN: u64 = 0x61DEA2C9_752A9062; // (Vehicle, BOOL) -> void
 const HASH_SET_VEHICLE_NOT_STEALABLE_AMBIENTLY: u64 = 0xA654094DF6368F51; // (Vehicle, BOOL) -> void
 const HASH_GET_PLAYER_INDEX: u64 = 0x26A8372BB81C7A4F; // () -> int
 const HASH_VI_GET_PLAYER_CHARACTER_HASH: u64 = 0x6BB683FC651CCE47; // (int) -> int
+
+/// Ordered `(native_hash, bool_arg)` calls applied by [`strip_vehicle_security`] to kill the
+/// real GPS tracker, theft gatekeeper, immobilizers (both bit 13 and bit 12), alarms, locks,
+/// and wanted-level triggers.
+const SECURITY_BOOL_CALLS: &[(u64, bool)] = &[
+    // Kill real anti-theft GPS tracker & block theft re-stamping (sets Comp30+0xE0 bit 2 = 0x04).
+    (CMD_SET_ENTITY_CAN_BE_STOLEN, false),
+    // Clear stolen flag & mark as player-owned.
+    (HASH_SET_VEHICLE_IS_STOLEN, false),
+    (HASH_SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER, true),
+    // Disable police wanted-level / tracker dispatch influence.
+    (HASH_SET_VEHICLE_INFLUENCES_WANTED_LEVEL, false),
+    // Kill anti-theft alarm.
+    (HASH_SET_VEHICLE_ALARM, false),
+    // Disable undriveable flag & both immobilizer bits (bit 13 + bit 12).
+    (HASH_SET_VEHICLE_UNDRIVEABLE, false),
+    (HASH_SET_VEHICLE_NEEDS_TO_BE_HOTWIRED, false),
+    (CMD_CLEAR_IMMOBILISER_B, false),
+    // Clear player-entry lock restrictions.
+    (HASH_SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS, false),
+    (HASH_SET_DONT_ALLOW_PLAYER_ENTER_IF_LOCKED, false),
+];
 
 const CHAR_HASH_JASON: u32 = 0x257E_5BAC;
 const CHAR_HASH_LUCIA: u32 = 0x2FE5_AF54;
@@ -164,76 +194,43 @@ fn read_security_status(g: &Game<'_>, veh: &Vehicle<'_>) -> Option<SecurityStatu
     })
 }
 
-/// Strips anti-theft tracker flags, alarm, immobilizer, door locks, and stolen status
+/// Strips anti-theft tracker flags (including `CMD_SET_ENTITY_CAN_BE_STOLEN(veh, false)` to set
+/// `Comp30+0xE0` bit 2 and kill `sub_14301D550` / `sub_144FC0DB0`), both immobilizer bits
+/// (`0xE0EF4FFB6A7C23C7` and `0xEF7185CF3B34C7C6`), alarm, door locks, and stolen status
 /// from `veh`, marks it player-owned, and starts the engine.
 fn strip_vehicle_security(g: &Game<'_>, veh: &Vehicle<'_>, start_engine: bool) -> Result<()> {
     let h: ScriptHandle = veh.handle()?;
 
-    // 1. Clear stolen flag & mark as player-owned
-    {
+    // 1. Kill real anti-theft GPS tracker, clear stolen/alarm/immobilizers/wanted/lock-restriction flags.
+    let mut tracker_killed = false;
+    let mut immob_b_cleared = false;
+    for &(hash, val) in SECURITY_BOOL_CALLS {
         let mut a = Args::new();
-        a.handle(h).bool(false);
-        // SAFETY: VEHICLE::SET_VEHICLE_IS_STOLEN(Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_IS_STOLEN, &a, 0) };
-    }
-    {
-        let mut a = Args::new();
-        a.handle(h).bool(true);
-        // SAFETY: VEHICLE::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER, &a, 0) };
-    }
-
-    // 2. Disable police wanted-level / tracker dispatch influence
-    {
-        let mut a = Args::new();
-        a.handle(h).bool(false);
-        // SAFETY: VEHICLE::SET_VEHICLE_INFLUENCES_WANTED_LEVEL(Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_INFLUENCES_WANTED_LEVEL, &a, 0) };
+        a.handle(h).bool(val);
+        // SAFETY: all hashes in SECURITY_BOOL_CALLS are verified (Vehicle, BOOL) -> void natives on 1.0.2.1.
+        let ok = unsafe { g.call_by_hash(hash, &a, 0) }.is_some();
+        if hash == CMD_SET_ENTITY_CAN_BE_STOLEN {
+            tracker_killed = ok;
+        } else if hash == CMD_CLEAR_IMMOBILISER_B {
+            immob_b_cleared = ok;
+        }
     }
 
-    // 3. Kill anti-theft alarm
-    {
-        let mut a = Args::new();
-        a.handle(h).bool(false);
-        // SAFETY: VEHICLE::SET_VEHICLE_ALARM(Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_ALARM, &a, 0) };
-    }
-
-    // 4. Disable immobilizer & cancel any active remote-halt
-    {
-        let mut a = Args::new();
-        a.handle(h).bool(false);
-        // SAFETY: VEHICLE::SET_VEHICLE_UNDRIVEABLE(Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_UNDRIVEABLE, &a, 0) };
-    }
+    // 2. Cancel any active remote-halt & unlock all doors.
     {
         let mut a = Args::new();
         a.handle(h);
         // SAFETY: VEHICLE::STOP_BRINGING_VEHICLE_TO_HALT(Vehicle) -> void
         let _ = unsafe { g.call_by_hash(HASH_STOP_BRINGING_VEHICLE_TO_HALT, &a, 0) };
     }
-
-    // 5. Unlock all doors & clear player-entry lock restrictions
     {
         let mut a = Args::new();
         a.handle(h).i32(VEHICLELOCK_UNLOCKED);
         // SAFETY: VEHICLE::SET_VEHICLE_DOORS_LOCKED(Vehicle, int) -> void
         let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_DOORS_LOCKED, &a, 0) };
     }
-    {
-        let mut a = Args::new();
-        a.handle(h).bool(false);
-        // SAFETY: VEHICLE::SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS(Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS, &a, 0) };
-    }
-    {
-        let mut a = Args::new();
-        a.handle(h).bool(false);
-        // SAFETY: VEHICLE::SET_DONT_ALLOW_PLAYER_TO_ENTER_VEHICLE_IF_LOCKED_FOR_PLAYER(Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_DONT_ALLOW_PLAYER_ENTER_IF_LOCKED, &a, 0) };
-    }
 
-    // 6. Restore engine health if immobilizer stalled/damaged it, and hot-start engine
+    // 3. Restore engine health if immobilizer stalled/damaged it, and hot-start engine.
     {
         let mut a = Args::new();
         a.handle(h);
@@ -255,7 +252,7 @@ fn strip_vehicle_security(g: &Game<'_>, veh: &Vehicle<'_>, start_engine: bool) -
         let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_ENGINE_ON, &a, 0) };
     }
 
-    // 7. Clear any attached tracker blip on the vehicle (if one exists)
+    // 4. Clear any attached tracker blip on the vehicle (if one exists).
     {
         let mut a = Args::new();
         a.handle(h).u32(0);
@@ -271,13 +268,9 @@ fn strip_vehicle_security(g: &Game<'_>, veh: &Vehicle<'_>, start_engine: bool) -
         }
     }
 
-    // 8. Clear hotwire requirement so the vehicle starts cleanly without breaking ignition
-    {
-        let mut a = Args::new();
-        a.handle(h).bool(false);
-        // SAFETY: VEHICLE::_0xE0EF4FFB6A7C23C7 (SET_VEHICLE_NEEDS_TO_BE_HOTWIRED) (Vehicle, BOOL) -> void
-        let _ = unsafe { g.call_by_hash(HASH_SET_VEHICLE_NEEDS_TO_BE_HOTWIRED, &a, 0) };
-    }
+    viper::log!(
+        "vehicle-tracker-remover: stripped vehicle (can_be_stolen_false={tracker_killed}, immob_b_false={immob_b_cleared}, start_engine={start_engine})"
+    );
 
     Ok(())
 }
@@ -714,7 +707,7 @@ fn register(m: &mut Mod) {
     let s_start = Rc::clone(&state);
     m.on_start(move |g| {
         s_start.borrow_mut().load(g);
-        viper::log!("vehicle-tracker-remover v0.2.0 ready");
+        viper::log!("vehicle-tracker-remover v0.2.7 ready");
         Ok(())
     });
 
@@ -784,4 +777,52 @@ fn register(m: &mut Mod) {
 
     let s_menu = Rc::clone(&state);
     m.menu(Key::F10, TrackerMenu { state: s_menu });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_strip_calls_real_tracker_killer_and_both_immobilizers_with_exact_polarities() {
+        // Real anti-theft GPS tracker killer: SET_ENTITY_CAN_BE_STOLEN(veh, false) -> Comp30+0xE0 |= 0x04.
+        assert_eq!(CMD_SET_ENTITY_CAN_BE_STOLEN, 0x61DEA2C9_752A9062);
+        assert!(
+            SECURITY_BOOL_CALLS.contains(&(0x61DEA2C9_752A9062, false)),
+            "must call SET_ENTITY_CAN_BE_STOLEN(veh, false)"
+        );
+        assert!(
+            !SECURITY_BOOL_CALLS.contains(&(0x61DEA2C9_752A9062, true)),
+            "polarity must be false (true clears bit 2)"
+        );
+
+        // Both immobilizer clear natives: bit 13 (0xE0EF4FFB6A7C23C7) and bit 12 (0xEF7185CF3B34C7C6).
+        assert_eq!(HASH_SET_VEHICLE_NEEDS_TO_BE_HOTWIRED, 0xE0EF_4FFB_6A7C_23C7);
+        assert_eq!(CMD_CLEAR_IMMOBILISER_B, 0xEF71_85CF_3B34_C7C6);
+        assert!(SECURITY_BOOL_CALLS.contains(&(0xE0EF_4FFB_6A7C_23C7, false)));
+        assert!(SECURITY_BOOL_CALLS.contains(&(0xEF71_85CF_3B34_C7C6, false)));
+
+        // Existing natives all preserved with exact polarities.
+        assert!(SECURITY_BOOL_CALLS.contains(&(HASH_SET_VEHICLE_IS_STOLEN, false)));
+        assert!(SECURITY_BOOL_CALLS.contains(&(HASH_SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER, true)));
+        assert!(SECURITY_BOOL_CALLS.contains(&(HASH_SET_VEHICLE_INFLUENCES_WANTED_LEVEL, false)));
+        assert!(SECURITY_BOOL_CALLS.contains(&(HASH_SET_VEHICLE_ALARM, false)));
+        assert!(SECURITY_BOOL_CALLS.contains(&(HASH_SET_VEHICLE_UNDRIVEABLE, false)));
+        assert!(SECURITY_BOOL_CALLS.contains(&(HASH_SET_VEHICLE_DOORS_LOCKED_FOR_ALL_PLAYERS, false)));
+        assert!(SECURITY_BOOL_CALLS.contains(&(HASH_SET_DONT_ALLOW_PLAYER_ENTER_IF_LOCKED, false)));
+        assert_eq!(SECURITY_BOOL_CALLS.len(), 10);
+    }
+
+    #[test]
+    fn tracker_killer_runs_before_stolen_and_wanted_flags() {
+        let tracker_pos = SECURITY_BOOL_CALLS
+            .iter()
+            .position(|&(h, _)| h == CMD_SET_ENTITY_CAN_BE_STOLEN)
+            .expect("tracker killer present");
+        let stolen_pos = SECURITY_BOOL_CALLS
+            .iter()
+            .position(|&(h, _)| h == HASH_SET_VEHICLE_IS_STOLEN)
+            .expect("stolen flag present");
+        assert!(tracker_pos < stolen_pos, "kill tracker/gatekeeper bit 2 before clearing IS_STOLEN");
+    }
 }
